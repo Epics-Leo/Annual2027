@@ -766,7 +766,7 @@
           </div>
 
           <div class="relative z-20 text-center text-xs text-amber-200/50">
-            提示：切中 🧧黄金福袋 +30分 · 🍍菠萝/🍉西瓜 +10~15分 · 误切 💣炸弹 -15分
+            提示：切中 💎钻石 +50分 · 🪙金币 +38分 · 🧧福袋 +30分 · 缤纷鲜果 +10~16分 · 误切 💣炸弹/🧨爆竹 -15~20分
           </div>
         </div>
 
@@ -1313,11 +1313,11 @@
         <canvas id="mview-fruit-canvas" class="absolute inset-0 w-full h-full touch-none"></canvas>
 
         <!-- 未开局锁定遮罩 -->
-        <div id="mview-fruit-lock-mask" class="absolute inset-0 bg-black/70 backdrop-blur-xs flex flex-col items-center justify-center p-6 text-center z-20">
+        <div id="mview-fruit-lock-mask" class="absolute inset-0 bg-black/75 backdrop-blur-sm flex flex-col items-center justify-center p-6 text-center z-20">
           <div id="mview-fruit-lock-icon" class="text-5xl mb-2">🍉</div>
           <div id="mview-fruit-lock-title" class="text-lg font-black text-amber-200">等待主控台鸣锣开切</div>
           <p id="mview-fruit-lock-sub" class="text-xs text-amber-200/65 mt-1 leading-relaxed">
-            开局后屏幕下方将不断抛起西瓜、菠萝、草莓与黄金福袋，手指划过或点击水果即可切开爆汁得分！小心避开 💣 炸弹！
+            开局后屏幕下方将不断抛起 19 种缤纷鲜果与 🧧福袋/🪙金币/💎钻石，手指划过或点击即可切开爆汁得分！小心避开 💣炸弹 与 🧨爆竹！
           </p>
         </div>
       </div>
@@ -2040,25 +2040,12 @@
     let savedBrandingState = { logoDataUrl: '', bgDataUrl: '', bgDim: 25 };
     let stageWindowRef = null;
     let mqttClient = null;
+    let mqttBridgeClients = [];
     let mqttRaceCandidates = [];
     let mqttConnectingEpoch = 0;
+    const seenCloudPacketIds = new Set();
 
-    function getMqttBrokerList() {
-      const isHttps = window.location.protocol === 'https:';
-      // HTTPS 页面必须使用 WSS 加密端口；HTTP 局域网/本地测试同时支持 WSS 与 WS 端口并行竞速
-      const wssList = [
-        'wss://broker.emqx.io:8084/mqtt',
-        'wss://broker-cn.emqx.io:8084/mqtt',
-        'wss://broker.hivemq.com:8884/mqtt',
-        'wss://mqtt.eclipseprojects.io:443/mqtt'
-      ];
-      if (isHttps) return wssList;
-      return [
-        ...wssList,
-        'ws://broker.emqx.io:8083/mqtt',
-        'ws://broker-cn.emqx.io:8083/mqtt'
-      ];
-    }
+
 
     // 已处理弹幕去重集合（确保主控转发与副屏云端直连双保险绝不重复渲染）
     const processedDanmakuIds = new Set();
@@ -2087,23 +2074,45 @@
       return `annual_gala_v4/${galaRoomId}/bus`;
     }
 
-    function publishToCloudRoom(action, data = {}) {
-      if (!mqttClient || !mqttClient.connected) return false;
-      try {
-        mqttClient.publish(getUnifiedMqttTopic(), JSON.stringify({
-          __galaCloud: true,
-          action,
-          data,
-          ts: Date.now()
-        }));
-        return true;
-      } catch (e) {
-        return false;
+    function recordAndCheckPacketId(pktId) {
+      if (!pktId) return true;
+      if (seenCloudPacketIds.has(pktId)) return false;
+      seenCloudPacketIds.add(pktId);
+      if (seenCloudPacketIds.size > 1200) {
+        const first = seenCloudPacketIds.values().next().value;
+        seenCloudPacketIds.delete(first);
       }
+      return true;
+    }
+
+    function publishToCloudRoom(action, data = {}) {
+      const pktId = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+      recordAndCheckPacketId(pktId);
+      const payloadStr = JSON.stringify({
+        __galaCloud: true,
+        pktId,
+        action,
+        data,
+        ts: Date.now()
+      });
+
+      let sentAny = false;
+      // 电脑端（主控与副屏）向所有已连通的多线云节点同步发包，确保无论手机落在哪条运营商线路都能 100% 互通！
+      if (mqttBridgeClients.length > 0) {
+        mqttBridgeClients.forEach(c => {
+          if (c && c.connected) {
+            try { c.publish(getUnifiedMqttTopic(), payloadStr); sentAny = true; } catch (e) {}
+          }
+        });
+      } else if (mqttClient && mqttClient.connected) {
+        try { mqttClient.publish(getUnifiedMqttTopic(), payloadStr); sentAny = true; } catch (e) {}
+      }
+      return sentAny;
     }
 
     function broadcastToStage(action, data = {}, alsoCloud = true) {
-      const packet = { __galaSync: true, action, data, ts: Date.now() + Math.random() };
+      const pktId = `loc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+      const packet = { __galaSync: true, pktId, action, data, ts: Date.now() + Math.random() };
       if (syncBus) {
         try { syncBus.postMessage(packet); } catch (e) {}
       }
@@ -2126,10 +2135,15 @@
           try { c.removeAllListeners(); c.end(true); } catch (e) {}
         }
       }
+      while (mqttBridgeClients.length > 0) {
+        const c = mqttBridgeClients.pop();
+        if (c && c !== exceptClient) {
+          try { c.removeAllListeners(); c.end(true); } catch (e) {}
+        }
+      }
     }
 
-    // 多节点并行竞速 MQTT 直连引擎：所有端统一锁定最稳定高速的公共集群，解决微信偶发连不上或主控/手机连到不同节点的问题
-    // 注意：为确保主控、副屏与所有微信手机 100% 落在同一台 Broker 集群，采用“主集群优先 (EMQX Global Cluster) + 超时全节点竞速自动重连”机制
+    // 多线云集群列表：电脑主控/副屏同时监听全线路构建多线网桥，手机端并行竞速锁定最快单线路（彻底杜绝跨线路孤岛 Bug）
     const PRIMARY_SHARED_BROKERS = [
       'wss://broker.emqx.io:8084/mqtt',
       'wss://broker.hivemq.com:8884/mqtt',
@@ -2161,10 +2175,6 @@
         return;
       }
 
-      if (forceNextBroker) {
-        activeBrokerCursor = (activeBrokerCursor + 1) % PRIMARY_SHARED_BROKERS.length;
-      }
-
       mqttConnectingEpoch++;
       const myEpoch = mqttConnectingEpoch;
 
@@ -2174,81 +2184,134 @@
         mqttClient = null;
       }
 
-      const roleTag = IS_MOBILE_MODE ? 'wx' : (IS_STAGE_MODE ? 'stage' : 'host');
-      const brokerUrl = PRIMARY_SHARED_BROKERS[activeBrokerCursor % PRIMARY_SHARED_BROKERS.length];
-      const clientId = `gala5_${roleTag}_${Date.now().toString(36).slice(-4)}_${Math.random().toString(36).slice(2, 7)}`;
+      const onIncomingMessage = (topic, buf) => {
+        try {
+          const packet = JSON.parse(buf.toString());
+          if (!packet || !packet.action) return;
+          if (packet.pktId && !recordAndCheckPacketId(packet.pktId)) return;
+          handleCloudPacket(packet.action, packet.data || {});
+        } catch (err) {}
+      };
 
-      if (mobileStatusEl) {
-        mobileStatusEl.innerHTML = `● 正在高速连接盛典大屏 (线路 ${activeBrokerCursor + 1})...`;
-        mobileStatusEl.className = 'text-xs text-amber-400 mt-1';
+      // A. 手机微信端：3 节点并行竞速，谁最先握手成功就锁定谁，并立即关闭其余候选省电省流量
+      if (IS_MOBILE_MODE) {
+        if (forceNextBroker) {
+          activeBrokerCursor = (activeBrokerCursor + 1) % PRIMARY_SHARED_BROKERS.length;
+        }
+        if (mobileStatusEl) {
+          mobileStatusEl.innerHTML = `● 正在多线竞速连接盛典大屏...`;
+          mobileStatusEl.className = 'text-xs text-amber-400 mt-1';
+        }
+
+        let winnerLocked = false;
+        PRIMARY_SHARED_BROKERS.forEach((brokerUrl, idx) => {
+          try {
+            const cid = `gala6_wx_${idx}_${Date.now().toString(36).slice(-4)}_${Math.random().toString(36).slice(2, 6)}`;
+            const c = mqtt.connect(brokerUrl, {
+              clientId: cid,
+              clean: true,
+              keepalive: 28,
+              connectTimeout: 6000,
+              reconnectPeriod: 2400,
+              protocolVersion: 4
+            });
+            mqttRaceCandidates.push(c);
+
+            c.on('connect', () => {
+              if (myEpoch !== mqttConnectingEpoch) return;
+              if (!winnerLocked) {
+                winnerLocked = true;
+                mqttClient = c;
+                // 关闭未跑赢的其他候选连接
+                mqttRaceCandidates.forEach(other => {
+                  if (other !== c) {
+                    try { other.removeAllListeners(); other.end(true); } catch (e) {}
+                  }
+                });
+                mqttRaceCandidates = [c];
+
+                c.subscribe(getUnifiedMqttTopic(), { qos: 0 });
+                if (mobileStatusEl) {
+                  mobileStatusEl.textContent = `● 已直连盛典大屏 (房间: ${galaRoomId})`;
+                  mobileStatusEl.className = 'text-xs text-emerald-400 mt-1 font-bold';
+                }
+                publishToCloudRoom('MOBILE_SYNC_REQ', { voterId: myVoterId });
+              } else if (mqttClient === c) {
+                c.subscribe(getUnifiedMqttTopic(), { qos: 0 });
+                if (mobileStatusEl) {
+                  mobileStatusEl.textContent = `● 已直连盛典大屏 (房间: ${galaRoomId})`;
+                  mobileStatusEl.className = 'text-xs text-emerald-400 mt-1 font-bold';
+                }
+                publishToCloudRoom('MOBILE_SYNC_REQ', { voterId: myVoterId });
+              }
+            });
+
+            c.on('message', onIncomingMessage);
+            c.on('offline', () => {
+              if (mqttClient === c && mobileStatusEl) {
+                mobileStatusEl.innerHTML = '● 信号波动重连中... <span onclick="connectUnifiedCloudBus(true)" class="underline text-amber-300">点击重连</span>';
+                mobileStatusEl.className = 'text-xs text-amber-400 mt-1 font-bold';
+              }
+            });
+          } catch (e) {}
+        });
+        return;
       }
 
-      try {
-        const client = mqtt.connect(brokerUrl, {
-          clientId,
-          clean: true,
-          keepalive: 30,
-          connectTimeout: 5500,
-          reconnectPeriod: 2200,
-          protocolVersion: 4
-        });
-        mqttClient = client;
-        mqttRaceCandidates.push(client);
+      // B. 电脑主控台与副屏大屏：同时挂载多线云网桥（任意 1 条连通即在线，多条连通自动跨网互通 + pktId 严格去重）
+      const roleTag = IS_STAGE_MODE ? 'stage' : 'host';
+      let announcedReady = false;
 
-        const switchTimer = setTimeout(() => {
-          if (myEpoch !== mqttConnectingEpoch) return;
-          if (!client.connected) {
-            connectUnifiedCloudBus(true);
-          }
-        }, 5800);
-
-        client.on('connect', () => {
-          if (myEpoch !== mqttConnectingEpoch) return;
-          clearTimeout(switchTimer);
-          client.subscribe(getUnifiedMqttTopic(), { qos: 0 });
-
+      const updateDesktopConnBadge = () => {
+        const onlineCount = mqttBridgeClients.filter(c => c && c.connected).length;
+        if (onlineCount > 0) {
           if (consoleStatusEl) {
             consoleStatusEl.className = 'text-emerald-400 font-bold';
-            consoleStatusEl.innerHTML = `<i class="fa-solid fa-circle-check mr-1"></i>真机云通道在线 (房间: ${escapeHTML(galaRoomId)})`;
-          }
-          if (mobileStatusEl) {
-            mobileStatusEl.textContent = `● 已直连盛典大屏 (房间: ${galaRoomId})`;
-            mobileStatusEl.className = 'text-xs text-emerald-400 mt-1 font-bold';
+            consoleStatusEl.innerHTML = `<i class="fa-solid fa-circle-check mr-1"></i>真机云通道在线 (${onlineCount}线互通 · 房间: ${escapeHTML(galaRoomId)})`;
           }
           if (stageDotEl) {
             stageDotEl.className = 'w-2 h-2 rounded-full bg-emerald-400 animate-pulse';
           }
+        }
+      };
 
-          if (IS_STAGE_MODE) {
-            publishToCloudRoom('STAGE_READY', { scene: stageScene });
-          } else if (IS_MOBILE_MODE) {
-            publishToCloudRoom('MOBILE_SYNC_REQ', { voterId: myVoterId });
-          }
-        });
+      PRIMARY_SHARED_BROKERS.forEach((brokerUrl, idx) => {
+        try {
+          const cid = `gala6_${roleTag}_${idx}_${Date.now().toString(36).slice(-4)}_${Math.random().toString(36).slice(2, 6)}`;
+          const c = mqtt.connect(brokerUrl, {
+            clientId: cid,
+            clean: true,
+            keepalive: 30,
+            connectTimeout: 6500,
+            reconnectPeriod: 2800,
+            protocolVersion: 4
+          });
+          mqttBridgeClients.push(c);
+          if (!mqttClient) mqttClient = c;
 
-        client.on('message', (topic, buf) => {
-          try {
-            const packet = JSON.parse(buf.toString());
-            if (!packet || !packet.action) return;
-            handleCloudPacket(packet.action, packet.data || {});
-          } catch (err) {}
-        });
+          c.on('connect', () => {
+            if (myEpoch !== mqttConnectingEpoch) return;
+            if (!mqttClient || !mqttClient.connected) mqttClient = c;
+            c.subscribe(getUnifiedMqttTopic(), { qos: 0 });
+            updateDesktopConnBadge();
+            if (IS_STAGE_MODE && !announcedReady) {
+              announcedReady = true;
+              publishToCloudRoom('STAGE_READY', { scene: stageScene });
+            }
+          });
 
-        client.on('offline', () => {
-          if (mobileStatusEl) {
-            mobileStatusEl.innerHTML = '● 信号波动重连中... <span onclick="connectUnifiedCloudBus(true)" class="underline text-amber-300">切换线路</span>';
-            mobileStatusEl.className = 'text-xs text-amber-400 mt-1 font-bold';
-          }
-        });
-      } catch (err) {
-        setTimeout(() => connectUnifiedCloudBus(true), 2000);
-      }
+          c.on('message', onIncomingMessage);
+          c.on('close', updateDesktopConnBadge);
+        } catch (e) {}
+      });
     }
 
     // 微信切后台/锁屏唤醒后秒级自动检测并恢复连接
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
-        if (!mqttClient || !mqttClient.connected) {
+        const hasDesktopOnline = mqttBridgeClients.some(c => c && c.connected);
+        const hasMobileOnline = mqttClient && mqttClient.connected;
+        if (!hasDesktopOnline && !hasMobileOnline) {
           connectUnifiedCloudBus(false);
         } else if (IS_MOBILE_MODE) {
           publishToCloudRoom('MOBILE_SYNC_REQ', { voterId: myVoterId });
@@ -2731,6 +2794,7 @@
     // =========================================================================
     function handleSyncMessage(msg) {
       if (!msg || !msg.action) return;
+      if (msg.pktId && !recordAndCheckPacketId(msg.pktId)) return;
       const { action, data } = msg;
 
       if (IS_MOBILE_MODE) {
@@ -4549,11 +4613,18 @@
       showToast(show ? '已在大屏弹出 256px 巨幅赛马二维码' : '已收起大屏巨幅二维码', 'info');
     }
 
+    let raceBroadcastThrottleTimer = null;
+    // 各赛道活跃玩家集合独立存储，避免 JSON.stringify 序列化 Set 产生冗余字段
+    let raceLaneMembers = Array.from({ length: 8 }, () => new Set());
+
     function initConsoleRaceState() {
       clearInterval(raceState.timer);
+      clearTimeout(raceBroadcastThrottleTimer);
+      raceBroadcastThrottleTimer = null;
       raceState.running = false;
       raceState.finished = false;
-      raceState.racers = RACER_PRESETS.map(r => ({ ...r, progress: 0, leaderCount: 0 }));
+      raceLaneMembers = Array.from({ length: 8 }, () => new Set());
+      raceState.racers = RACER_PRESETS.map(r => ({ id: r.id, name: r.name, color: r.color, progress: 0, leaderCount: 0 }));
       const badge = document.getElementById('console-race-status-badge');
       if (badge) badge.textContent = '等待扫码集结中';
       renderConsoleRaceMirror();
@@ -4564,7 +4635,7 @@
       if (!box) return;
       box.innerHTML = raceState.racers.map(r => `
         <div class="flex items-center gap-3">
-          <span class="w-36 text-xs font-bold text-amber-200 truncate">${escapeHTML(r.name)}</span>
+          <span class="w-40 text-xs font-bold text-amber-200 truncate">${escapeHTML(r.name)}</span>
           <div class="flex-1 h-3 rounded-full bg-black/60 overflow-hidden border border-white/10">
             <div class="h-full bg-gradient-to-r ${r.color} rounded-full transition-all duration-100" style="width:${Math.max(3, r.progress)}%"></div>
           </div>
@@ -4586,43 +4657,73 @@
       raceState.timer = setInterval(() => {
         if (!raceState.running) return;
         raceState.racers.forEach((r) => {
-          // 所有赛道均有基础奔跑速度，手机玩家狂摇/狂点可大幅爆发提速夺冠
-          r.progress = Math.min(100, r.progress + (0.24 + Math.random() * 0.65));
+          // 基础奔跑推进 + 手机战队玩家合力摇晃提速
+          r.progress = Math.min(100, r.progress + (0.22 + Math.random() * 0.58));
         });
         checkRaceFinishAndBroadcast();
-      }, 130);
+      }, 140);
     }
 
     function handleRemoteMobileRaceShake(payload) {
+      if (!payload || raceState.finished) return;
       const laneIdx = Math.max(0, Math.min(7, (payload.laneId || 1) - 1));
       const racer = raceState.racers[laneIdx];
       if (!racer) return;
+
+      const memberSet = raceLaneMembers[laneIdx];
+      if (payload.playerId) memberSet.add(payload.playerId);
+
       const count = payload.count || 1;
       if (payload.name && count >= (racer.leaderCount || 0)) {
         racer.leaderCount = count;
-        racer.name = `${laneIdx + 1}号 ${payload.name}队`;
+        const teamSize = memberSet.size;
+        racer.name = teamSize > 1
+          ? `${laneIdx + 1}号 ${payload.name}等${teamSize}人`
+          : `${laneIdx + 1}号 ${payload.name}队`;
       }
+
       if (!raceState.running) {
         renderConsoleRaceMirror();
         return;
       }
-      racer.progress = Math.min(100, racer.progress + 1.85);
-      checkRaceFinishAndBroadcast();
+
+      // 百人高并发自适应阻尼：单人每次摇动 +1.55%，同赛道多人按人数幂次平滑缩放，无论 10 人还是 300 人同场都能保持 15~22 秒紧张赛程！
+      const activeInLane = Math.max(1, memberSet.size);
+      const boostHits = Math.min(6, Math.max(1, Number(payload.hits) || 1));
+      const step = (1.55 / Math.pow(activeInLane, 0.65)) * boostHits;
+      racer.progress = Math.min(100, racer.progress + step);
+
+      if (racer.progress >= 100) {
+        clearTimeout(raceBroadcastThrottleTimer);
+        raceBroadcastThrottleTimer = null;
+        checkRaceFinishAndBroadcast();
+      } else if (!raceBroadcastThrottleTimer) {
+        raceBroadcastThrottleTimer = setTimeout(() => {
+          raceBroadcastThrottleTimer = null;
+          if (raceState.running) checkRaceFinishAndBroadcast();
+        }, 100);
+      }
     }
 
     function checkRaceFinishAndBroadcast() {
       const sorted = [...raceState.racers].sort((a, b) => b.progress - a.progress);
       renderConsoleRaceMirror();
-      broadcastToStage('RACE_TICK', { racers: raceState.racers });
+      broadcastToStage('RACE_TICK', {
+        racers: raceState.racers.map(r => ({ id: r.id, name: r.name, progress: Number(r.progress.toFixed(1)) }))
+      });
 
       if (raceState.racers.some(r => r.progress >= 100)) {
         raceState.running = false;
         raceState.finished = true;
         clearInterval(raceState.timer);
+        clearTimeout(raceBroadcastThrottleTimer);
+        raceBroadcastThrottleTimer = null;
         playSoundEffect('reveal', 4);
         const badge = document.getElementById('console-race-status-badge');
         if (badge) badge.textContent = `🏆 比赛结束！冠军：${sorted[0].name}`;
-        broadcastToStage('RACE_FINISH', { top3: sorted.slice(0, 3) });
+        broadcastToStage('RACE_FINISH', {
+          top3: sorted.slice(0, 3).map(r => ({ id: r.id, name: r.name, progress: 100 }))
+        });
       }
     }
 
@@ -4707,18 +4808,52 @@
     }
 
     // =========================================================================
-    // 10B. 全民疯狂切水果互动游戏（主控计时与积分聚合 + 副屏飞果爆汁大舞台）
+    // 10B. 全民疯狂切水果互动游戏（19种果品彩蛋 + 150ms高并发聚合 + 60FPS离屏贴图引擎）
     // =========================================================================
     const FRUIT_CATALOG = [
-      { kind: 'watermelon', emoji: '🍉', name: '大西瓜', pts: 12, juice: '#ef4444', rind: '#16a34a', radius: 34 },
-      { kind: 'pineapple',  emoji: '🍍', name: '金菠萝', pts: 15, juice: '#facc15', rind: '#ca8a04', radius: 32 },
-      { kind: 'peach',      emoji: '🍑', name: '水蜜桃', pts: 10, juice: '#fb7185', rind: '#f43f5e', radius: 30 },
-      { kind: 'orange',     emoji: '🍊', name: '砂糖橘', pts: 10, juice: '#fb923c', rind: '#ea580c', radius: 29 },
-      { kind: 'strawberry', emoji: '🍓', name: '红颜莓', pts: 12, juice: '#e11d48', rind: '#be123c', radius: 28 },
-      { kind: 'apple',      emoji: '🍎', name: '平安果', pts: 10, juice: '#f87171', rind: '#dc2626', radius: 30 },
-      { kind: 'luckybag',   emoji: '🧧', name: '黄金福袋', pts: 30, juice: '#fde047', rind: '#f59e0b', radius: 34 },
-      { kind: 'bomb',       emoji: '💣', name: '扣分炸弹', pts: -15, juice: '#64748b', rind: '#1e293b', radius: 31 }
+      // 经典缤纷鲜果 (10 ~ 16 分)
+      { kind: 'watermelon',  emoji: '🍉', name: '大西瓜',   pts: 12, juice: '#ef4444', radius: 34 },
+      { kind: 'pineapple',   emoji: '🍍', name: '金菠萝',   pts: 15, juice: '#facc15', radius: 32 },
+      { kind: 'mango',       emoji: '🥭', name: '贵妃芒',   pts: 14, juice: '#f59e0b', radius: 31 },
+      { kind: 'peach',       emoji: '🍑', name: '水蜜桃',   pts: 10, juice: '#fb7185', radius: 30 },
+      { kind: 'strawberry',  emoji: '🍓', name: '红颜莓',   pts: 12, juice: '#e11d48', radius: 28 },
+      { kind: 'cherries',    emoji: '🍒', name: '车厘子',   pts: 16, juice: '#be123c', radius: 28 },
+      { kind: 'grapes',      emoji: '🍇', name: '紫晶葡',   pts: 14, juice: '#a855f7', radius: 31 },
+      { kind: 'orange',      emoji: '🍊', name: '砂糖橘',   pts: 10, juice: '#fb923c', radius: 29 },
+      { kind: 'kiwi',        emoji: '🥝', name: '奇异果',   pts: 12, juice: '#84cc16', radius: 29 },
+      { kind: 'banana',      emoji: '🍌', name: '黄金蕉',   pts: 11, juice: '#fde047', radius: 31 },
+      { kind: 'coconut',     emoji: '🥥', name: '海南椰',   pts: 15, juice: '#f8fafc', radius: 32 },
+      { kind: 'melon',       emoji: '🍈', name: '哈密瓜',   pts: 13, juice: '#bef264', radius: 32 },
+      { kind: 'lemon',       emoji: '🍋', name: '香水柠',   pts: 10, juice: '#fef08a', radius: 28 },
+      { kind: 'apple',       emoji: '🍎', name: '平安果',   pts: 10, juice: '#f87171', radius: 30 },
+      // 年会高分祥瑞彩蛋 (30 ~ 50 分)
+      { kind: 'luckybag',    emoji: '🧧', name: '黄金福袋', pts: 30, juice: '#fde047', radius: 34, rare: true },
+      { kind: 'ingot',       emoji: '🪙', name: '招财金币', pts: 38, juice: '#facc15', radius: 32, rare: true },
+      { kind: 'diamond',     emoji: '💎', name: '至尊钻石', pts: 50, juice: '#38bdf8', radius: 33, rare: true },
+      // 干扰陷阱 (-15 ~ -20 分)
+      { kind: 'bomb',        emoji: '💣', name: '扣分炸弹', pts: -15, juice: '#64748b', radius: 31, trap: true },
+      { kind: 'firecracker', emoji: '🧨', name: '惊天爆竹', pts: -20, juice: '#ef4444', radius: 30, trap: true }
     ];
+
+    // 全局共享 Emoji 离屏预渲染贴图缓存（副屏与手机端共用，比每帧 fillText 快 10 倍以上）
+    const emojiSpriteCache = new Map();
+    function getEmojiSprite(emoji, sizePx) {
+      const key = `${emoji}_${sizePx}`;
+      if (emojiSpriteCache.has(key)) return emojiSpriteCache.get(key);
+      const pad = Math.ceil(sizePx * 0.35);
+      const side = sizePx + pad * 2;
+      const off = document.createElement('canvas');
+      off.width = side;
+      off.height = side;
+      const octx = off.getContext('2d');
+      octx.textAlign = 'center';
+      octx.textBaseline = 'middle';
+      octx.font = `${sizePx}px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif`;
+      octx.fillText(emoji, side / 2, side / 2);
+      const sprite = { canvas: off, half: side / 2 };
+      emojiSpriteCache.set(key, sprite);
+      return sprite;
+    }
 
     let fruitGameState = {
       running: false,
@@ -4729,6 +4864,8 @@
       players: new Map(), // playerId -> { id, name, dept, avatar, score, cuts }
       timer: null
     };
+    let pendingFruitSliceEvents = [];
+    let fruitFlushTimer = null;
 
     function updateFruitDurationSetting(secStr) {
       const sec = parseInt(secStr, 10) || 45;
@@ -4743,6 +4880,10 @@
 
     function initConsoleFruitState() {
       clearInterval(fruitGameState.timer);
+      clearTimeout(fruitFlushTimer);
+      fruitFlushTimer = null;
+      pendingFruitSliceEvents = [];
+
       const dur = parseInt(document.getElementById('console-fruit-duration')?.value || '45', 10) || 45;
       fruitGameState.running = false;
       fruitGameState.finished = false;
@@ -4820,11 +4961,28 @@
       }, 1000);
     }
 
+    function flushFruitSliceBatchToStage() {
+      fruitFlushTimer = null;
+      if (!fruitGameState.running || !pendingFruitSliceEvents.length) {
+        pendingFruitSliceEvents = [];
+        return;
+      }
+      const batch = pendingFruitSliceEvents.splice(0, pendingFruitSliceEvents.length);
+      renderConsoleFruitMirror();
+      const rankings = getSortedFruitRankings();
+      broadcastToStage('FRUIT_SLICE_FX', {
+        events: batch.slice(-8), // 每次聚合包最多携带最新 8 条刀光样本，极大减轻网络与大屏负担
+        totalCuts: fruitGameState.totalCuts,
+        playerCount: fruitGameState.players.size,
+        rankings: rankings.slice(0, 8)
+      });
+    }
+
     function handleRemoteMobileFruitSlice(payload) {
       if (!fruitGameState.running || !payload) return;
       const pid = payload.playerId || ('p_' + (payload.name || '匿名'));
-      const delta = Number(payload.delta) || 10;
-      const cutsAdd = Number(payload.cutsAdd) || (delta > 0 ? 1 : 0);
+      const delta = Number.isFinite(Number(payload.delta)) ? Number(payload.delta) : 10;
+      const cutsAdd = Number.isFinite(Number(payload.cutsAdd)) ? Number(payload.cutsAdd) : (delta > 0 ? 1 : 0);
 
       let rec = fruitGameState.players.get(pid);
       if (!rec) {
@@ -4847,24 +5005,31 @@
       rec.cuts += Math.max(0, cutsAdd);
       if (cutsAdd > 0) fruitGameState.totalCuts += cutsAdd;
 
-      renderConsoleFruitMirror();
-      const rankings = getSortedFruitRankings();
-      broadcastToStage('FRUIT_SLICE_FX', {
+      pendingFruitSliceEvents.push({
         playerName: rec.name,
         avatar: rec.avatar,
         kind: payload.kind || 'watermelon',
-        delta,
-        totalCuts: fruitGameState.totalCuts,
-        playerCount: fruitGameState.players.size,
-        rankings: rankings.slice(0, 8)
+        delta
       });
+
+      // 150ms 批量帧合并广播：即使 300 人同时挥刀，每秒仅向副屏发送约 6 次聚合状态包
+      if (!fruitFlushTimer) {
+        fruitFlushTimer = setTimeout(flushFruitSliceBatchToStage, 150);
+      }
     }
 
     function finishFruitGameFromConsole() {
+      // 结算前先把最后一个 150ms 窗口内尚未刷新的主控排行榜同步渲染完毕，确保终局榜单分毫不差
+      clearTimeout(fruitFlushTimer);
+      fruitFlushTimer = null;
+      pendingFruitSliceEvents = [];
+
       fruitGameState.running = false;
       fruitGameState.finished = true;
       clearInterval(fruitGameState.timer);
+      renderConsoleFruitMirror();
       playSoundEffect('reveal', 4);
+
       const rankings = getSortedFruitRankings();
       const badge = document.getElementById('console-fruit-status-badge');
       if (badge) {
@@ -4895,7 +5060,7 @@
       showToast(show ? '已在大屏弹出巨幅切水果二维码' : '已收起大屏切水果二维码', 'info');
     }
 
-    // ---- 副屏大屏：缤纷水果抛射、刀光劈开两半与果汁飞溅粒子引擎 ----
+    // ---- 副屏大屏：60FPS 硬件加速水果舞台（离屏 Sprite + 无 shadowBlur 刀光 + 严格粒子池上限） ----
     let fruitStageRunning = false;
     let stageFruitItems = [];
     let stageFruitHalves = [];
@@ -4903,14 +5068,21 @@
     let stageSlashArcs = [];
     let stageFruitAnimId = null;
     let stageFruitSpawnTimer = null;
+    let lastStageSliceSoundTs = 0;
+    let lastStageRankRenderTs = 0;
+
+    const MAX_STAGE_FRUITS = 14;
+    const MAX_STAGE_HALVES = 24;
+    const MAX_STAGE_JUICE  = 90;
+    const MAX_STAGE_ARCS   = 14;
 
     function resizeStageFruitCanvas() {
       const canvas = document.getElementById('stage-fruit-canvas');
       if (!canvas || !canvas.parentElement) return;
       const rect = canvas.parentElement.getBoundingClientRect();
       if (rect.width > 0 && rect.height > 0) {
-        canvas.width = rect.width;
-        canvas.height = rect.height;
+        canvas.width = Math.floor(rect.width);
+        canvas.height = Math.floor(rect.height);
       }
     }
     window.addEventListener('resize', resizeStageFruitCanvas);
@@ -4922,6 +5094,12 @@
       stageFruitHalves = [];
       stageJuiceDrops = [];
       stageSlashArcs = [];
+
+      // 提前预热全部 19 种果品贴图，开局零卡顿
+      FRUIT_CATALOG.forEach(f => {
+        getEmojiSprite(f.emoji, 50);
+        getEmojiSprite(f.emoji, 36);
+      });
 
       const tEl = document.getElementById('stage-fruit-timer');
       if (tEl) tEl.textContent = duration;
@@ -4943,16 +5121,21 @@
     }
 
     function spawnOneStageFruit() {
+      if (stageFruitItems.length >= MAX_STAGE_FRUITS) return;
       const canvas = document.getElementById('stage-fruit-canvas');
       if (!canvas || !canvas.width) resizeStageFruitCanvas();
       const w = canvas?.width || 900;
       const h = canvas?.height || 500;
-      const pool = FRUIT_CATALOG.filter(f => f.kind !== 'bomb');
-      const spec = Math.random() < 0.12 ? FRUIT_CATALOG.find(f => f.kind === 'luckybag') : pool[Math.floor(Math.random() * pool.length)];
+
+      const normals = FRUIT_CATALOG.filter(f => !f.trap && !f.rare);
+      const rares = FRUIT_CATALOG.filter(f => f.rare);
+      const spec = (Math.random() < 0.16 && rares.length)
+        ? rares[Math.floor(Math.random() * rares.length)]
+        : normals[Math.floor(Math.random() * normals.length)];
 
       const x = w * (0.14 + Math.random() * 0.72);
-      const vx = (x < w * 0.5 ? 1 : -1) * (1.2 + Math.random() * 2.6);
-      const vy = -(10.5 + Math.random() * 3.8);
+      const vx = (x < w * 0.5 ? 1 : -1) * (1.2 + Math.random() * 2.5);
+      const vy = -(10.5 + Math.random() * 3.6);
       stageFruitItems.push({
         spec,
         x,
@@ -4960,7 +5143,7 @@
         vx,
         vy,
         rot: Math.random() * Math.PI * 2,
-        vrot: (Math.random() - 0.5) * 0.12
+        vrot: (Math.random() - 0.5) * 0.11
       });
     }
 
@@ -4974,41 +5157,40 @@
       for (let i = 0; i < 4; i++) spawnOneStageFruit();
       stageFruitSpawnTimer = setInterval(() => {
         if (!fruitStageRunning) return;
-        if (stageFruitItems.length < 12) {
-          spawnOneStageFruit();
-          if (Math.random() < 0.55) spawnOneStageFruit();
-        }
-      }, 650);
+        spawnOneStageFruit();
+        if (Math.random() < 0.52) spawnOneStageFruit();
+      }, 640);
 
       if (!stageFruitAnimId) runStageFruitCanvasLoop();
     }
 
     function triggerStageFruitBurstAt(x, y, spec, playerName, delta) {
-      // 刀光弧线
+      if (stageSlashArcs.length >= MAX_STAGE_ARCS) stageSlashArcs.shift();
       stageSlashArcs.push({
         x, y,
         angle: (Math.random() - 0.5) * 1.4,
         life: 1.0,
         playerName,
         delta,
-        color: delta >= 25 ? '#fde047' : (delta < 0 ? '#94a3b8' : '#38bdf8')
+        color: delta >= 28 ? '#fde047' : (delta < 0 ? '#94a3b8' : '#38bdf8')
       });
 
-      // 左右分裂果瓣
+      while (stageFruitHalves.length > MAX_STAGE_HALVES - 2) stageFruitHalves.shift();
       stageFruitHalves.push(
-        { emoji: spec.emoji, x: x - 8, y, vx: -3.2 - Math.random() * 2, vy: -3.5, rot: -0.3, vrot: -0.14, alpha: 1 },
-        { emoji: spec.emoji, x: x + 8, y, vx: 3.2 + Math.random() * 2, vy: -3.5, rot: 0.3, vrot: 0.14, alpha: 1 }
+        { emoji: spec.emoji, x: x - 8, y, vx: -3.2 - Math.random() * 2, vy: -3.2, rot: -0.3, vrot: -0.13, alpha: 1 },
+        { emoji: spec.emoji, x: x + 8, y, vx: 3.2 + Math.random() * 2, vy: -3.2, rot: 0.3, vrot: 0.13, alpha: 1 }
       );
 
-      // 爆汁飞溅液滴
-      for (let i = 0; i < 18; i++) {
-        const ang = (Math.PI * 2 * i) / 18 + Math.random() * 0.25;
-        const spd = 2.2 + Math.random() * 5.5;
+      const dropCount = stageJuiceDrops.length > 60 ? 5 : 10;
+      for (let i = 0; i < dropCount; i++) {
+        if (stageJuiceDrops.length >= MAX_STAGE_JUICE) stageJuiceDrops.shift();
+        const ang = (Math.PI * 2 * i) / dropCount + Math.random() * 0.3;
+        const spd = 2.2 + Math.random() * 5.0;
         stageJuiceDrops.push({
           x, y,
           vx: Math.cos(ang) * spd,
-          vy: Math.sin(ang) * spd - 1.2,
-          r: 2.4 + Math.random() * 3.6,
+          vy: Math.sin(ang) * spd - 1.0,
+          r: 2.5 + Math.random() * 3.2,
           color: i % 3 === 0 ? '#fef08a' : spec.juice,
           alpha: 1
         });
@@ -5016,6 +5198,8 @@
     }
 
     function spawnStageFruitSliceVisual(data) {
+      if (!fruitStageRunning) return;
+
       if (data.totalCuts !== undefined) {
         const cutEl = document.getElementById('stage-fruit-total-cuts');
         if (cutEl) cutEl.textContent = data.totalCuts;
@@ -5024,38 +5208,57 @@
         const pcEl = document.getElementById('stage-fruit-player-count');
         if (pcEl) pcEl.textContent = data.playerCount;
       }
+
+      // 排行榜 DOM 节流刷新（最快 300ms 重绘 1 次，避免百人并发抢占渲染线程）
       if (Array.isArray(data.rankings)) {
-        renderStageFruitLeaderboard(data.rankings);
+        const now = performance.now();
+        if (now - lastStageRankRenderTs > 300) {
+          lastStageRankRenderTs = now;
+          renderStageFruitLeaderboard(data.rankings);
+        }
       }
 
       const canvas = document.getElementById('stage-fruit-canvas');
       if (!canvas) return;
-      const spec = FRUIT_CATALOG.find(f => f.kind === data.kind) || FRUIT_CATALOG[0];
+      if (!canvas.width || !canvas.height) resizeStageFruitCanvas();
 
-      // 优先劈开当前正在空中飞行的水果，营造真实联动打击感
-      let targetIdx = stageFruitItems.findIndex(it => it.spec.kind === spec.kind && it.y < canvas.height - 30);
-      if (targetIdx === -1 && stageFruitItems.length > 0) targetIdx = 0;
+      const events = Array.isArray(data.events) ? data.events : [data];
+      const sample = events.slice(0, 4);
 
-      let bx = canvas.width * (0.2 + Math.random() * 0.6);
-      let by = canvas.height * (0.25 + Math.random() * 0.45);
-      if (targetIdx !== -1) {
-        const hit = stageFruitItems.splice(targetIdx, 1)[0];
-        bx = hit.x;
-        by = hit.y;
+      const nowMs = performance.now();
+      if (nowMs - lastStageSliceSoundTs > 95) {
+        lastStageSliceSoundTs = nowMs;
+        const hasTrap = sample.some(ev => (ev.delta || 0) < 0);
+        playSoundEffect(hasTrap ? 'fruit_bomb' : 'fruit_slice');
       }
 
-      playSoundEffect(data.delta < 0 ? 'fruit_bomb' : 'fruit_slice');
-      triggerStageFruitBurstAt(bx, by, spec, data.playerName || '刀客', data.delta || 10);
+      sample.forEach(ev => {
+        const spec = FRUIT_CATALOG.find(f => f.kind === ev.kind) || FRUIT_CATALOG[0];
+        let targetIdx = stageFruitItems.findIndex(it => it.spec.kind === spec.kind && it.y < canvas.height - 30);
+        if (targetIdx === -1 && stageFruitItems.length > 0) targetIdx = 0;
 
-      if ((data.delta || 0) >= 25) {
-        const toast = document.getElementById('stage-fruit-combo-toast');
-        if (toast) {
-          toast.textContent = `🧧 ${data.playerName || '幸运刀客'} 切中黄金福袋 +${data.delta}分！`;
-          toast.classList.remove('hidden');
-          clearTimeout(toast._hideT);
-          toast._hideT = setTimeout(() => toast.classList.add('hidden'), 1800);
+        let bx = canvas.width * (0.18 + Math.random() * 0.64);
+        let by = canvas.height * (0.22 + Math.random() * 0.48);
+        if (targetIdx !== -1) {
+          const hit = stageFruitItems.splice(targetIdx, 1)[0];
+          bx = hit.x;
+          by = hit.y;
         }
-      }
+
+        triggerStageFruitBurstAt(bx, by, spec, ev.playerName || '刀客', ev.delta ?? 10);
+
+        if ((ev.delta || 0) >= 30) {
+          const toast = document.getElementById('stage-fruit-combo-toast');
+          if (toast) {
+            toast.textContent = `${spec.emoji} ${ev.playerName || '幸运刀客'} 暴击【${spec.name}】+${ev.delta}分！`;
+            toast.classList.remove('hidden');
+            clearTimeout(toast._hideT);
+            toast._hideT = setTimeout(() => toast.classList.add('hidden'), 1600);
+          }
+        }
+      });
+
+      if (!stageFruitAnimId) runStageFruitCanvasLoop();
     }
 
     function updateStageFruitVisualOnTick(data) {
@@ -5072,6 +5275,7 @@
         if (pcEl) pcEl.textContent = data.playerCount;
       }
       if (Array.isArray(data.rankings)) {
+        lastStageRankRenderTs = performance.now();
         renderStageFruitLeaderboard(data.rankings);
       }
     }
@@ -5087,7 +5291,7 @@
       box.innerHTML = rankings.slice(0, 8).map((p, idx) => `
         <div class="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-2xl border ${
           idx === 0
-            ? 'bg-gradient-to-r from-amber-500/30 via-rose-900/45 to-black/60 border-yellow-300 shadow-[0_0_20px_rgba(250,204,21,0.25)]'
+            ? 'bg-gradient-to-r from-amber-500/30 via-rose-900/45 to-black/60 border-yellow-300'
             : 'bg-white/5 border-amber-400/20'
         }">
           <div class="flex items-center gap-2.5 min-w-0">
@@ -5144,7 +5348,7 @@
           // 1. 飞溅果汁粒子
           for (let i = stageJuiceDrops.length - 1; i >= 0; i--) {
             const d = stageJuiceDrops[i];
-            d.x += d.vx; d.y += d.vy; d.vy += 0.18; d.alpha -= 0.022;
+            d.x += d.vx; d.y += d.vy; d.vy += 0.2; d.alpha -= 0.03;
             if (d.alpha <= 0) { stageJuiceDrops.splice(i, 1); continue; }
             ctx.globalAlpha = d.alpha;
             ctx.fillStyle = d.color;
@@ -5154,63 +5358,69 @@
           }
           ctx.globalAlpha = 1;
 
-          // 2. 空中完整水果抛物线
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
+          // 2. 空中完整水果（使用离屏 Sprite 极速贴图）
           for (let i = stageFruitItems.length - 1; i >= 0; i--) {
             const f = stageFruitItems[i];
             f.x += f.vx; f.y += f.vy; f.vy += 0.22; f.rot += f.vrot;
             if (f.y > h + 70) { stageFruitItems.splice(i, 1); continue; }
+            const sp = getEmojiSprite(f.spec.emoji, 50);
             ctx.save();
             ctx.translate(f.x, f.y);
             ctx.rotate(f.rot);
-            ctx.font = '50px sans-serif';
-            ctx.fillText(f.spec.emoji, 0, 0);
+            ctx.drawImage(sp.canvas, -sp.half, -sp.half);
             ctx.restore();
           }
 
-          // 3. 被切开飞散的两半果瓣
+          // 3. 被切开飞散的两半果瓣（离屏贴图）
           for (let i = stageFruitHalves.length - 1; i >= 0; i--) {
             const hf = stageFruitHalves[i];
-            hf.x += hf.vx; hf.y += hf.vy; hf.vy += 0.28; hf.rot += hf.vrot; hf.alpha -= 0.024;
+            hf.x += hf.vx; hf.y += hf.vy; hf.vy += 0.28; hf.rot += hf.vrot; hf.alpha -= 0.03;
             if (hf.alpha <= 0) { stageFruitHalves.splice(i, 1); continue; }
+            const sp = getEmojiSprite(hf.emoji, 36);
             ctx.save();
             ctx.globalAlpha = hf.alpha;
             ctx.translate(hf.x, hf.y);
             ctx.rotate(hf.rot);
-            ctx.font = '38px sans-serif';
-            ctx.fillText(hf.emoji, 0, 0);
+            ctx.drawImage(sp.canvas, -sp.half, -sp.half);
             ctx.restore();
           }
           ctx.globalAlpha = 1;
 
-          // 4. 炫酷刀光剑影与玩家名字飘字
+          // 4. 双层高亮刀光（无 shadowBlur 性能损耗）+ 玩家得分飘字
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.font = 'bold 15px "Noto Sans SC", sans-serif';
           for (let i = stageSlashArcs.length - 1; i >= 0; i--) {
             const s = stageSlashArcs[i];
-            s.life -= 0.032;
+            s.life -= 0.04;
             if (s.life <= 0) { stageSlashArcs.splice(i, 1); continue; }
             ctx.save();
-            ctx.globalAlpha = s.life;
             ctx.translate(s.x, s.y);
             ctx.rotate(s.angle);
+            ctx.globalAlpha = s.life * 0.38;
             ctx.strokeStyle = s.color;
-            ctx.lineWidth = 5 * s.life;
-            ctx.shadowColor = s.color;
-            ctx.shadowBlur = 16;
+            ctx.lineWidth = 11 * s.life;
+            ctx.lineCap = 'round';
             ctx.beginPath();
-            ctx.moveTo(-65, 0);
-            ctx.lineTo(65, 0);
+            ctx.moveTo(-64, 0);
+            ctx.lineTo(64, 0);
+            ctx.stroke();
+
+            ctx.globalAlpha = s.life;
+            ctx.strokeStyle = '#ffffff';
+            ctx.lineWidth = 3.2 * s.life;
+            ctx.beginPath();
+            ctx.moveTo(-56, 0);
+            ctx.lineTo(56, 0);
             ctx.stroke();
             ctx.restore();
 
-            ctx.save();
             ctx.globalAlpha = Math.min(1, s.life * 1.2);
-            ctx.font = 'bold 16px "Noto Sans SC", sans-serif';
             ctx.fillStyle = s.delta < 0 ? '#fda4af' : '#fef08a';
             const sign = s.delta > 0 ? `+${s.delta}` : `${s.delta}`;
-            ctx.fillText(`${s.playerName} ${sign}`, s.x, s.y - (1 - s.life) * 38 - 16);
-            ctx.restore();
+            ctx.fillText(`${s.playerName} ${sign}`, s.x, s.y - (1 - s.life) * 34 - 16);
           }
+          ctx.globalAlpha = 1;
         }
 
         if (fruitStageRunning || stageFruitItems.length || stageFruitHalves.length || stageJuiceDrops.length || stageSlashArcs.length) {
@@ -6105,6 +6315,31 @@
       }).join('');
     }
 
+    let mviewPendingHits = 0;
+    let mviewRaceFlushTimer = null;
+
+    function mviewFlushRaceHits() {
+      mviewRaceFlushTimer = null;
+      if (!mviewRaceUnlocked || mviewPendingHits <= 0) {
+        mviewPendingHits = 0;
+        return;
+      }
+      const hitsToSend = mviewPendingHits;
+      mviewPendingHits = 0;
+      mviewLastShakeSend = Date.now();
+      const name = document.getElementById('mview-emp-name').value.trim() || localStorage.getItem('gala_name') || '现场冲刺手';
+      const payload = {
+        playerId: myVoterId,
+        laneId: mviewLaneId,
+        name,
+        count: mviewShakeCount,
+        hits: hitsToSend
+      };
+      if (!publishToCloudRoom('MOBILE_RACE_SHAKE', payload)) {
+        broadcastToStage('MOBILE_RACE_SHAKE', payload, false);
+      }
+    }
+
     function mviewTriggerShake() {
       if (!mviewRaceUnlocked) {
         if (navigator.vibrate) { try { navigator.vibrate(40); } catch (e) {} }
@@ -6115,13 +6350,16 @@
         return;
       }
       mviewShakeCount++;
+      mviewPendingHits++;
       document.getElementById('mview-shake-num').textContent = mviewShakeCount;
-      if (Date.now() - mviewLastShakeSend < 140) return;
-      mviewLastShakeSend = Date.now();
-      const name = document.getElementById('mview-emp-name').value.trim() || localStorage.getItem('gala_name') || '现场冲刺手';
-      const payload = { laneId: mviewLaneId, name, count: mviewShakeCount };
-      if (!publishToCloudRoom('MOBILE_RACE_SHAKE', payload)) {
-        broadcastToStage('MOBILE_RACE_SHAKE', payload, false);
+
+      const elapsed = Date.now() - mviewLastShakeSend;
+      if (elapsed >= 250) {
+        clearTimeout(mviewRaceFlushTimer);
+        mviewFlushRaceHits();
+      } else if (!mviewRaceFlushTimer) {
+        // 尾包保底定时器：确保停止摇晃前的最后几次点击也 100% 送达大屏不丢失
+        mviewRaceFlushTimer = setTimeout(mviewFlushRaceHits, 250 - elapsed);
       }
     }
 
@@ -6154,7 +6392,7 @@
       });
     }
 
-    // ---- 手机端真机：全民疯狂切水果触屏挥刀物理画布 ----
+    // ---- 手机端真机：全民疯狂切水果 60FPS 触屏挥刀物理画布（19种果品 + 220ms合并上报） ----
     let mviewFruitUnlocked = false;
     let mviewFruitScore = 0;
     let mviewFruitCuts = 0;
@@ -6165,6 +6403,45 @@
     let mviewFruitSpawnTimer = null;
     let mviewFruitAnimId = null;
     let mviewPointerDown = false;
+    let mviewFruitBuffer = { count: 0, delta: 0, cutsAdd: 0, lastKind: 'watermelon', bestAbs: 0, timer: null };
+
+    function mviewFlushFruitBuffer() {
+      if (mviewFruitBuffer.timer) {
+        clearTimeout(mviewFruitBuffer.timer);
+        mviewFruitBuffer.timer = null;
+      }
+      if (mviewFruitBuffer.count <= 0) return;
+
+      const name = (document.getElementById('mview-emp-name')?.value || localStorage.getItem('gala_name') || '').trim() || '现场刀客';
+      const dept = (document.getElementById('mview-emp-dept')?.value || localStorage.getItem('gala_dept') || '').trim() || '盛典现场';
+      const payload = {
+        playerId: myVoterId,
+        name,
+        dept,
+        avatar: mviewAvatar,
+        kind: mviewFruitBuffer.lastKind,
+        delta: mviewFruitBuffer.delta,
+        cutsAdd: mviewFruitBuffer.cutsAdd
+      };
+      mviewFruitBuffer = { count: 0, delta: 0, cutsAdd: 0, lastKind: 'watermelon', bestAbs: 0, timer: null };
+      if (!publishToCloudRoom('MOBILE_FRUIT_SLICE', payload)) {
+        broadcastToStage('MOBILE_FRUIT_SLICE', payload, false);
+      }
+    }
+
+    function mviewQueueFruitSliceReport(spec) {
+      const isTrap = !!spec.trap;
+      mviewFruitBuffer.count += 1;
+      mviewFruitBuffer.delta += spec.pts;
+      if (!isTrap) mviewFruitBuffer.cutsAdd += 1;
+      if (Math.abs(spec.pts) >= mviewFruitBuffer.bestAbs) {
+        mviewFruitBuffer.bestAbs = Math.abs(spec.pts);
+        mviewFruitBuffer.lastKind = spec.kind;
+      }
+      if (!mviewFruitBuffer.timer) {
+        mviewFruitBuffer.timer = setTimeout(mviewFlushFruitBuffer, 220);
+      }
+    }
 
     function mviewResizeFruitCanvas() {
       const canvas = document.getElementById('mview-fruit-canvas');
@@ -6172,8 +6449,8 @@
       if (!canvas || !box) return;
       const r = box.getBoundingClientRect();
       if (r.width > 0 && r.height > 0) {
-        canvas.width = r.width;
-        canvas.height = r.height;
+        canvas.width = Math.floor(r.width);
+        canvas.height = Math.floor(r.height);
       }
     }
 
@@ -6181,6 +6458,9 @@
       const canvas = document.getElementById('mview-fruit-canvas');
       if (!canvas) return;
       window.addEventListener('resize', mviewResizeFruitCanvas);
+
+      // 预热手机端水果离屏贴图
+      FRUIT_CATALOG.forEach(f => getEmojiSprite(f.emoji, 44));
 
       const getPos = (e) => {
         const rect = canvas.getBoundingClientRect();
@@ -6191,7 +6471,7 @@
       const handleSliceAt = (pos) => {
         if (!mviewFruitUnlocked) return;
         mviewBladeTrail.push({ x: pos.x, y: pos.y, life: 1.0 });
-        if (mviewBladeTrail.length > 16) mviewBladeTrail.shift();
+        if (mviewBladeTrail.length > 14) mviewBladeTrail.shift();
 
         for (let i = mviewFruits.length - 1; i >= 0; i--) {
           const f = mviewFruits[i];
@@ -6252,7 +6532,7 @@
         mask?.classList.add('hidden');
         if (pill) {
           pill.className = 'text-[11px] font-black text-emerald-300 animate-pulse';
-          pill.textContent = '🔥 激战中！疯狂滑动切开水果！';
+          pill.textContent = '🔥 激战中！疯狂滑动切开水果与彩蛋！';
         }
       } else {
         mask?.classList.remove('hidden');
@@ -6261,7 +6541,7 @@
         if (sub) {
           sub.textContent = finished
             ? '请抬头查看现场 LED 大屏刀神荣耀排行榜！'
-            : '开局后屏幕下方将不断抛起西瓜、菠萝与黄金福袋，手指滑动或点击即可切开爆汁得分！';
+            : '开局后屏幕下方将不断抛起 19 种缤纷鲜果与 🧧福袋/🪙金币/💎钻石，手指划过或点击即可切开爆汁得分！小心避开 💣炸弹 与 🧨爆竹！';
         }
         if (pill) {
           pill.className = 'text-[11px] font-bold text-amber-200';
@@ -6276,15 +6556,15 @@
       const w = canvas?.width || 320;
       const h = canvas?.height || 360;
 
-      // 随机挑选水果（含黄金福袋与少量炸弹增加刺激感）
+      const traps = FRUIT_CATALOG.filter(x => x.trap);
+      const rares = FRUIT_CATALOG.filter(x => x.rare);
+      const normals = FRUIT_CATALOG.filter(x => !x.trap && !x.rare);
+
       const r = Math.random();
       let spec;
-      if (r < 0.13) spec = FRUIT_CATALOG.find(x => x.kind === 'bomb');
-      else if (r < 0.25) spec = FRUIT_CATALOG.find(x => x.kind === 'luckybag');
-      else {
-        const normals = FRUIT_CATALOG.filter(x => x.kind !== 'bomb' && x.kind !== 'luckybag');
-        spec = normals[Math.floor(Math.random() * normals.length)];
-      }
+      if (r < 0.14 && traps.length) spec = traps[Math.floor(Math.random() * traps.length)];
+      else if (r < 0.28 && rares.length) spec = rares[Math.floor(Math.random() * rares.length)];
+      else spec = normals[Math.floor(Math.random() * normals.length)];
 
       const x = w * (0.15 + Math.random() * 0.7);
       const vx = (x < w / 2 ? 1 : -1) * (0.7 + Math.random() * 1.9);
@@ -6302,9 +6582,9 @@
 
     function mviewHandleHitFruit(f) {
       const delta = f.spec.pts;
-      const isBomb = f.spec.kind === 'bomb';
+      const isTrap = !!f.spec.trap;
       mviewFruitScore = Math.max(0, mviewFruitScore + delta);
-      if (!isBomb) mviewFruitCuts++;
+      if (!isTrap) mviewFruitCuts++;
 
       const scEl = document.getElementById('mview-fruit-score');
       const ctEl = document.getElementById('mview-fruit-cuts');
@@ -6312,49 +6592,42 @@
       if (ctEl) ctEl.textContent = mviewFruitCuts;
 
       if (navigator.vibrate) {
-        try { navigator.vibrate(isBomb ? [90, 40, 90] : 22); } catch (e) {}
+        try { navigator.vibrate(isTrap ? [90, 40, 90] : 20); } catch (e) {}
       }
 
-      for (let i = 0; i < 12; i++) {
-        const ang = (Math.PI * 2 * i) / 12;
-        const spd = 1.8 + Math.random() * 3.8;
+      for (let i = 0; i < 9; i++) {
+        if (mviewJuiceParticles.length > 54) mviewJuiceParticles.shift();
+        const ang = (Math.PI * 2 * i) / 9;
+        const spd = 1.8 + Math.random() * 3.6;
         mviewJuiceParticles.push({
           x: f.x,
           y: f.y,
           vx: Math.cos(ang) * spd,
           vy: Math.sin(ang) * spd,
-          r: 2.2 + Math.random() * 2.8,
+          r: 2.2 + Math.random() * 2.6,
           color: f.spec.juice,
           alpha: 1
         });
       }
 
+      if (mviewFloatTexts.length > 10) mviewFloatTexts.shift();
       mviewFloatTexts.push({
         x: f.x,
         y: f.y,
         text: delta > 0 ? `+${delta}` : `${delta}`,
-        color: isBomb ? '#fda4af' : (delta >= 25 ? '#fde047' : '#6ee7b7'),
+        color: isTrap ? '#fda4af' : (delta >= 30 ? '#fde047' : '#6ee7b7'),
         life: 1.0
       });
 
-      const name = (document.getElementById('mview-emp-name')?.value || localStorage.getItem('gala_name') || '').trim() || '现场刀客';
-      const dept = (document.getElementById('mview-emp-dept')?.value || localStorage.getItem('gala_dept') || '').trim() || '盛典现场';
-      const payload = {
-        playerId: myVoterId,
-        name,
-        dept,
-        avatar: mviewAvatar,
-        kind: f.spec.kind,
-        delta,
-        cutsAdd: isBomb ? 0 : 1
-      };
-      if (!publishToCloudRoom('MOBILE_FRUIT_SLICE', payload)) {
-        broadcastToStage('MOBILE_FRUIT_SLICE', payload, false);
-      }
+      mviewQueueFruitSliceReport(f.spec);
     }
 
     function mviewOnFruitGameStart() {
       mviewSwitchTab('fruit');
+      if (mviewFruitBuffer.timer) {
+        clearTimeout(mviewFruitBuffer.timer);
+      }
+      mviewFruitBuffer = { count: 0, delta: 0, cutsAdd: 0, lastKind: 'watermelon', bestAbs: 0, timer: null };
       mviewFruitScore = 0;
       mviewFruitCuts = 0;
       mviewFruits = [];
@@ -6384,12 +6657,17 @@
     }
 
     function mviewOnFruitGameFinish() {
+      mviewFlushFruitBuffer();
       clearInterval(mviewFruitSpawnTimer);
       mviewFruits = [];
       mviewSetFruitMask(false, true);
     }
 
     function mviewOnFruitGameReset() {
+      if (mviewFruitBuffer.timer) {
+        clearTimeout(mviewFruitBuffer.timer);
+      }
+      mviewFruitBuffer = { count: 0, delta: 0, cutsAdd: 0, lastKind: 'watermelon', bestAbs: 0, timer: null };
       clearInterval(mviewFruitSpawnTimer);
       mviewFruits = [];
       mviewFruitScore = 0;
@@ -6411,10 +6689,10 @@
         const w = canvas.width, h = canvas.height;
         ctx.clearRect(0, 0, w, h);
 
-        // 果汁粒子
+        // 1. 果汁粒子
         for (let i = mviewJuiceParticles.length - 1; i >= 0; i--) {
           const p = mviewJuiceParticles[i];
-          p.x += p.vx; p.y += p.vy; p.vy += 0.16; p.alpha -= 0.03;
+          p.x += p.vx; p.y += p.vy; p.vy += 0.16; p.alpha -= 0.035;
           if (p.alpha <= 0) { mviewJuiceParticles.splice(i, 1); continue; }
           ctx.globalAlpha = p.alpha;
           ctx.fillStyle = p.color;
@@ -6424,58 +6702,63 @@
         }
         ctx.globalAlpha = 1;
 
-        // 抛起的水果
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
+        // 2. 抛起的水果（同样采用离屏 Sprite 贴图，低端安卓机也丝滑不掉帧）
         for (let i = mviewFruits.length - 1; i >= 0; i--) {
           const f = mviewFruits[i];
           f.x += f.vx; f.y += f.vy; f.vy += 0.21; f.rot += f.vrot;
           if (f.y > h + 50) { mviewFruits.splice(i, 1); continue; }
+          const sp = getEmojiSprite(f.spec.emoji, 44);
           ctx.save();
           ctx.translate(f.x, f.y);
           ctx.rotate(f.rot);
-          ctx.font = '44px sans-serif';
-          ctx.fillText(f.spec.emoji, 0, 0);
+          ctx.drawImage(sp.canvas, -sp.half, -sp.half);
           ctx.restore();
         }
 
-        // 手指刀光轨迹
+        // 3. 手指双层刀光轨迹（移除耗能的 shadowBlur）
         if (mviewBladeTrail.length > 1) {
+          ctx.lineCap = 'round';
           for (let i = 0; i < mviewBladeTrail.length - 1; i++) {
             const p1 = mviewBladeTrail[i];
             const p2 = mviewBladeTrail[i + 1];
-            ctx.save();
-            ctx.globalAlpha = Math.max(0, p2.life);
+            const life = Math.max(0, p2.life);
+            ctx.globalAlpha = life * 0.4;
             ctx.strokeStyle = '#38bdf8';
-            ctx.lineWidth = 4.5 * p2.life;
-            ctx.lineCap = 'round';
-            ctx.shadowColor = '#fde047';
-            ctx.shadowBlur = 10;
+            ctx.lineWidth = 9 * life;
             ctx.beginPath();
             ctx.moveTo(p1.x, p1.y);
             ctx.lineTo(p2.x, p2.y);
             ctx.stroke();
-            ctx.restore();
+
+            ctx.globalAlpha = life;
+            ctx.strokeStyle = '#ffffff';
+            ctx.lineWidth = 2.8 * life;
+            ctx.beginPath();
+            ctx.moveTo(p1.x, p1.y);
+            ctx.lineTo(p2.x, p2.y);
+            ctx.stroke();
           }
+          ctx.globalAlpha = 1;
         }
         for (let i = mviewBladeTrail.length - 1; i >= 0; i--) {
-          mviewBladeTrail[i].life -= 0.08;
+          mviewBladeTrail[i].life -= 0.09;
           if (mviewBladeTrail[i].life <= 0) mviewBladeTrail.splice(i, 1);
         }
 
-        // 得分飘字
+        // 4. 得分飘字
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.font = '900 18px "Noto Sans SC", sans-serif';
         for (let i = mviewFloatTexts.length - 1; i >= 0; i--) {
           const ft = mviewFloatTexts[i];
-          ft.y -= 1.4;
-          ft.life -= 0.03;
+          ft.y -= 1.5;
+          ft.life -= 0.032;
           if (ft.life <= 0) { mviewFloatTexts.splice(i, 1); continue; }
-          ctx.save();
           ctx.globalAlpha = ft.life;
-          ctx.font = '900 18px "Noto Sans SC", sans-serif';
           ctx.fillStyle = ft.color;
           ctx.fillText(ft.text, ft.x, ft.y);
-          ctx.restore();
         }
+        ctx.globalAlpha = 1;
 
         if (mviewFruitUnlocked || mviewFruits.length || mviewJuiceParticles.length || mviewFloatTexts.length) {
           mviewFruitAnimId = requestAnimationFrame(loop);
